@@ -2,21 +2,29 @@ import { normalizeWords } from "./words.mjs";
 
 const MIN_SEGMENT_SECONDS = 0.2;
 const SILENCE_PAD_SECONDS = 0.15;
+const WORD_TIMING_SLACK_SECONDS = 0.1;
 
 export function compileCutList(transcript, opts = {}) {
+  return compileCutPlan(transcript, opts).segments;
+}
+
+export function compileCutPlan(transcript, opts = {}) {
   const words = normalizeWords(transcript);
   if (opts.keep != null && hasRemovalSource(opts)) {
     throw new Error("--keep is mutually exclusive with removal options");
   }
 
-  if (opts.keep != null) {
-    const duration = durationFrom(words, opts);
-    const ranges = parseTimeRanges(opts.keep);
+  const ranges = opts.keep != null ? parseTimeRanges(opts.keep) : null;
+  const duration = durationFrom(words, opts, ranges);
+  return { duration, segments: keptSegments(words, opts, ranges, duration) };
+}
+
+function keptSegments(words, opts, ranges, duration) {
+  if (ranges) {
     return finalizeKept(duration != null ? clampRanges(ranges, duration) : ranges);
   }
 
-  const duration = durationFrom(words, opts);
-  if (!duration) return [];
+  if (!duration || !words.some(({ start, end }) => end > start && end > 0)) return [];
 
   const removals = [
     ...parseTimeRanges(opts.remove),
@@ -37,9 +45,61 @@ function hasRemovalSource(opts) {
   );
 }
 
-function durationFrom(words, opts) {
+function recordingDuration(recording, transcriptEnd, audioOnly, ranges) {
+  const { tracks, format, start, missingBytes, sourceError } = recording;
+  let duration = 0;
+  let audio;
+  let mismatch;
+  for (const track of tracks) {
+    if (audioOnly && !track.audio) continue;
+    const { duration: decoded, header, frameSeconds, audioPreroll } = track;
+    const audioFrame = track.audio ? frameSeconds : 0;
+    const pastHeader =
+      header > 0 && round6(decoded - header - frameSeconds) > WORD_TIMING_SLACK_SECONDS;
+    // Decoding a compressed packet may extend past the declared end of its track.
+    const end =
+      header > 0 && (pastHeader || decoded - header <= audioFrame)
+        ? Math.min(header, decoded)
+        : decoded;
+    if (track.audio) audio = end;
+    duration = Math.max(duration, end);
+    let padding = 0;
+    if (format === "mp3") padding = Math.max(0, start) + audioFrame;
+    if (format === "ogg") padding = audioFrame;
+    if (format === "matroska,webm") padding = 0.001 + (audioPreroll ?? 0);
+    const truncated = header > 0 && round3(header - padding) > round3(end);
+    if ((truncated || pastHeader) && (!mismatch || end < mismatch.end))
+      mismatch = { header, end, decoded };
+  }
+  if (audioOnly && !audio) throw new Error("recording has no decodable audio");
+  const shortSpeech = round6(transcriptEnd - (audio ?? duration)) > WORD_TIMING_SLACK_SECONDS;
+  const available = Math.min(
+    mismatch?.end ?? duration,
+    shortSpeech ? (audio ?? duration) : duration,
+  );
+  const fits = ranges?.length && ranges.every((range) => range.end <= available);
+  if ((mismatch || shortSpeech || missingBytes || sourceError) && !fits) {
+    const reportedLength = mismatch
+      ? `header ${round3(mismatch.header)}s, decoded ${round3(mismatch.decoded)}s`
+      : "no longer declared track";
+    throw new Error(
+      `${shortSpeech ? "speech track" : "recording"} ends at ${round3(available)}s (transcript ${round3(transcriptEnd)}s, ${reportedLength}). ` +
+        (missingBytes ? `WAV data is missing ${missingBytes} bytes. ` : "") +
+        (sourceError ? sourceError + " " : "") +
+        "Check the source or choose --keep ranges within the recording.",
+    );
+  }
+  return duration;
+}
+
+function durationFrom(words, opts, ranges) {
+  if (opts.recording) {
+    const transcriptEnd = words.reduce((end, word) => Math.max(end, word.end), 0);
+    return recordingDuration(opts.recording, transcriptEnd, opts.audioOnly, ranges);
+  }
   const explicit = Number(opts.duration ?? opts.totalDuration);
   if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  if (ranges) return null;
   const last = words.at(-1);
   return last && Number.isFinite(last.end) && last.end > 0 ? last.end : null;
 }
